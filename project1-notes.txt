@@ -1,0 +1,415 @@
+============================================================
+PROJECT 1 — CISCO PACKET TRACER: BUILD & SECURE A SMALL
+ENTERPRISE NETWORK
+Personal working notes — steps, commands, and troubleshooting
+============================================================
+
+GOAL
+----
+Build a small 3-VLAN enterprise network (Sales, IT, Management)
+using 1 router (router-on-a-stick) and 2 switches, then apply
+security controls (SSH-only access, port security, ACLs) and
+prove they work with real tests.
+
+------------------------------------------------------------
+1. TOPOLOGY DESIGN
+------------------------------------------------------------
+Devices: 1 Router (R1), 2 Switches (SW1, SW2), 1 Server, 6 PCs
+
+Cabling plan:
+  R1 Gi0/0  <-->  SW (trunk)
+  SW <--> SW (trunk, between the two switches)
+  PCs/Server --> access ports on whichever switch holds their VLAN
+
+VLANs:
+  VLAN 10 SALES      192.168.10.0/24   gateway 192.168.10.1
+  VLAN 20 IT         192.168.20.0/24   gateway 192.168.20.1
+  VLAN 30 MGMT       192.168.30.0/24   gateway 192.168.30.1
+  VLAN 999 PARKING   unused ports, set as native VLAN on trunks
+
+Server: static IP 192.168.20.10 /24, GW 192.168.20.1, DNS 8.8.8.8
+
+NOTE: In the end, the switch physically wired direct to the
+router turned out to be the one holding the Sales/IT/Server
+config (we called it SW1), and the other switch held the
+Management config (SW2). The labels ended up swapped from the
+original plan, but it doesn't matter functionally — what
+matters is the trunk + VLAN config is consistent on both ends.
+
+------------------------------------------------------------
+2. ROUTER (R1) CONFIGURATION — commands used
+------------------------------------------------------------
+enable
+configure terminal
+hostname R1
+no ip domain-lookup
+banner motd #Authorized Access Only - All activity is monitored#
+enable secret Cisco123!
+username admin privilege 15 secret Admin123!
+
+line console 0
+ password ConsolePass1
+ login
+ exec-timeout 5 0
+line vty 0 4
+ login local
+ transport input ssh
+ exec-timeout 5 0
+
+ip domain-name enterprise.local
+crypto key generate rsa          <- generates 1024-bit key when prompted
+ip ssh version 2
+
+interface GigabitEthernet0/0
+ no shutdown
+
+interface GigabitEthernet0/0.10
+ encapsulation dot1Q 10
+ ip address 192.168.10.1 255.255.255.0
+
+interface GigabitEthernet0/0.20
+ encapsulation dot1Q 20
+ ip address 192.168.20.1 255.255.255.0
+
+interface GigabitEthernet0/0.30
+ encapsulation dot1Q 30
+ ip address 192.168.30.1 255.255.255.0
+
+interface GigabitEthernet0/0.999
+ encapsulation dot1Q 999 native
+
+ip dhcp excluded-address 192.168.10.1 192.168.10.99
+ip dhcp excluded-address 192.168.20.1 192.168.20.99
+ip dhcp excluded-address 192.168.30.1 192.168.30.99
+
+ip dhcp pool SALES
+ network 192.168.10.0 255.255.255.0
+ default-router 192.168.10.1
+ dns-server 8.8.8.8
+
+ip dhcp pool IT
+ network 192.168.20.0 255.255.255.0
+ default-router 192.168.20.1
+ dns-server 8.8.8.8
+
+ip dhcp pool MGMT
+ network 192.168.30.0 255.255.255.0
+ default-router 192.168.30.1
+ dns-server 8.8.8.8
+
+! Block Sales from reaching Management
+access-list 110 deny ip 192.168.10.0 0.0.0.255 192.168.30.0 0.0.0.255
+access-list 110 permit ip any any
+interface GigabitEthernet0/0.30
+ ip access-group 110 out
+
+! Only allow SSH to R1 from the Management subnet
+access-list 10 permit 192.168.30.0 0.0.0.255
+line vty 0 4
+ access-class 10 in
+
+end
+write memory
+
+------------------------------------------------------------
+3. SWITCH CONFIGURATION (applied to both SW1 and SW2,
+   with each switch's own management IP)
+------------------------------------------------------------
+enable
+configure terminal
+hostname SW1          (or SW2)
+no ip domain-lookup
+banner motd #Authorized Access Only#
+enable secret Cisco123!
+username admin privilege 15 secret Admin123!
+
+line console 0
+ password ConsolePass1
+ login
+line vty 0 4
+ login local
+ transport input ssh
+
+ip domain-name enterprise.local
+crypto key generate rsa     <- 1024 bit
+ip ssh version 2
+
+vlan 10
+ name SALES
+vlan 20
+ name IT
+vlan 30
+ name MGMT
+vlan 999
+ name PARKING
+
+interface vlan 30
+ ip address 192.168.30.3 255.255.255.0   (SW1) / .2 (SW2)
+ no shutdown
+ip default-gateway 192.168.30.1
+
+! Trunk port(s) to router / other switch
+interface GigabitEthernet0/1
+ switchport mode trunk
+ switchport trunk native vlan 999
+ switchport trunk allowed vlan 10,20,30,999
+
+! Access ports with port security (sticky MAC, shutdown on violation)
+interface range FastEthernet0/1 - 2
+ switchport mode access
+ switchport access vlan 10              (or 20 / 30 depending on switch)
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security mac-address sticky
+ switchport port-security violation shutdown
+ no shutdown
+
+! Unused ports parked + shut down
+interface range FastEthernet0/3 - 24
+ switchport mode access
+ switchport access vlan 999
+ shutdown
+
+end
+write memory
+
+SW1 final port layout:
+  Fa0/1, Fa0/2 -> VLAN 10 (Sales)    -> PC0, PC1
+  Fa0/3, Fa0/4 -> VLAN 20 (IT)       -> PC2, PC3
+  Fa0/5        -> VLAN 20 (Server)   -> Server0 (static 192.168.20.10)
+  Fa0/6-24     -> VLAN 999, shutdown
+
+SW2 final port layout:
+  Fa0/1, Fa0/2 -> VLAN 30 (MGMT)     -> PC4, PC5
+  Fa0/3-24     -> VLAN 999, shutdown
+
+------------------------------------------------------------
+4. PC / SERVER IP RESULTS (confirmed via ipconfig)
+------------------------------------------------------------
+PC0  -> 192.168.10.101  (DHCP, Sales)
+PC1  -> 192.168.10.100  (DHCP, Sales)
+PC2  -> 192.168.20.101  (DHCP, IT)
+PC3  -> 192.168.20.100  (DHCP, IT)
+PC4  -> 192.168.30.100  (DHCP, Management)
+PC5  -> 192.168.30.101  (DHCP, Management)
+Server0 -> 192.168.20.10 (static)
+
+------------------------------------------------------------
+5. PROBLEMS HIT + HOW THEY WERE FIXED
+------------------------------------------------------------
+PROBLEM 1 — Typed config into the wrong device
+  While trying to start SW2's config, accidentally typed
+  "hostname SW2" while still inside R1's own terminal — it
+  renamed the router instead of the switch.
+  FIX: typed "hostname R1" again to rename it back, then made
+  sure to click the actual switch ICON in the topology (not
+  just stay in the same CLI tab) before continuing.
+
+PROBLEM 2 — crypto key generate rsa modulus 1024 failed
+  Typing the modulus size inline ("crypto key generate rsa
+  modulus 1024") threw "Invalid input detected".
+  FIX: ran "crypto key generate rsa" with no arguments and let
+  it interactively prompt "How many bits in the modulus
+  [512]:" then typed 1024 at that prompt.
+
+PROBLEM 3 — ACL command split across two lines by terminal
+  Pasting access-list 110 as one long line got wrapped/cut by
+  the terminal, so it was read as two separate half-commands
+  ("% Incomplete command" / "% Invalid input").
+  FIX: typed the ACL line manually as a single unbroken line
+  instead of pasting a multi-line block all at once.
+
+PROBLEM 4 — R1 lost its entire configuration
+  After saving and coming back later, R1 booted into the
+  "Would you like to enter basic management setup?" wizard —
+  meaning startup-config was empty. Likely caused by the
+  router being power-cycled/reloaded before "write memory" was
+  followed immediately by saving the .pkt file.
+  FIX: broke out of the setup wizard, confirmed with
+  "show startup-config" that it really was empty, then
+  retyped R1's entire configuration from scratch. This time,
+  pressed Ctrl+S to save the Packet Tracer file IMMEDIATELY
+  after "write memory" finished, instead of continuing to
+  another device first.
+  LESSON: always save the .pkt file right after write memory
+  on a device, not at the very end of a whole session.
+
+PROBLEM 5 — Wrong / extra cabling between devices
+  An extra direct cable existed between the Router and the
+  second switch (should not exist — router should only ever
+  connect to ONE switch), and the switch-to-switch trunk cable
+  was missing entirely. This caused one link to show red/down.
+  FIX: deleted the incorrect Router-to-SW1 cable, then added
+  the correct Switch-to-Switch cable.
+
+PROBLEM 6 — Native VLAN mismatch on switch trunk
+  After re-cabling, got:
+  "%CDP-4-NATIVE_VLAN_MISMATCH: Native VLAN mismatch
+  discovered on GigabitEthernet0/2 (1), with SW2
+  GigabitEthernet0/1 (999)."
+  Cause: the cable had landed on a switch port (Gi0/2) that
+  had never actually been configured as a trunk — only Gi0/1
+  had the trunk config, so Gi0/2 was still sitting on default
+  native VLAN 1 while the other side expected VLAN 999.
+  FIX: applied the trunk configuration (switchport mode trunk,
+  native vlan 999, allowed vlan list) directly onto the actual
+  port the cable was using (Gi0/2), instead of moving the
+  cable again. Confirmed clean with "show interfaces trunk"
+  afterward — both ends matched on native VLAN 999.
+
+PROBLEM 7 — Confusion about which switch was "SW1" vs "SW2"
+  The switch directly wired to the router turned out to hold
+  the Sales/IT/Server configuration, not the Management
+  configuration as originally planned — opposite of the first
+  mental model.
+  FIX: ran "show running-config | include hostname" directly
+  on the device instead of guessing from the diagram, and just
+  worked with the physical layout as it actually existed
+  rather than renaming/re-cabling to match the original plan.
+  LESSON: always confirm identity/config with a CLI command
+  rather than trusting a diagram or memory of which device is
+  which — a screenshot of the topology can be misread (traced
+  one PC's cable incorrectly at one point, re-confirmed by
+  checking "show interfaces status" on the switch instead).
+
+PROBLEM 8 — Port security violation test ping timed out with
+  violation count still at 0
+  Moved a different PC (PC6) onto a port whose sticky MAC was
+  already locked to another PC, expecting an instant security
+  violation + err-disabled port. Ping timed out but
+  "show port-security" still showed 0 violations on that port.
+  STATUS: still being investigated — next step is to confirm
+  PC6 actually landed on the exact same physical port (Fa0/1)
+  as the original PC, since a port shut down from
+  "interface range Fa0/6-24 ... shutdown" earlier would also
+  cause a ping timeout but for a totally different reason
+  (administratively down, not a security violation).
+
+------------------------------------------------------------
+6. CONNECTIVITY TEST RESULTS (so far)
+------------------------------------------------------------
+Test 1 — PC0 -> PC1 (same VLAN, Sales)
+  Result: 4/4 success. Same-VLAN switching confirmed working.
+
+Test 2 — PC0 -> Server0 (cross-VLAN, Sales -> IT)
+  Result: 3/4 success (first packet timed out due to ARP
+  resolution delay, normal behavior). Inter-VLAN routing via
+  R1 confirmed working.
+
+Test 3 — PC0 -> PC4 (cross-VLAN, Sales -> Management)
+  Result: 100% loss, "Destination host unreachable" returned
+  FROM R1 itself (192.168.10.1) — confirms this is a
+  deliberate ACL 110 deny, not a broken link. Security control
+  confirmed working.
+
+Test 4 — SSH from PC0 (Sales) to R1 (192.168.30.1... note:
+  actually SSH'd to R1 management reachability via its
+  interfaces)
+  Result: "Connection refused by remote host" — correctly
+  blocked, since PC0's subnet is not permitted by ACL 10 /
+  access-class on the VTY lines.
+
+Test 5 — SSH from PC4 (Management) to R1
+  Result: SUCCESS — password accepted, banner displayed,
+  logged straight into R1#. Confirms ACL 10 + access-class
+  correctly allow Management while blocking everyone else.
+
+Test 6 — Port security violation (unplug legit PC, plug in a
+  different PC on the same port)
+  Result: CONFIRMED WORKING after troubleshooting (see below).
+  Port went to Secure-shutdown, violation count hit 1, and the
+  intruding MAC (PC6's) was correctly logged.
+
+------------------------------------------------------------
+7. FINISHING THE PORT SECURITY TEST (how it actually got
+   solved)
+------------------------------------------------------------
+First attempt: unplugged PC0 from Fa0/1 and plugged PC6 into
+what was assumed to be the same port, then pinged. Violation
+count stayed at 0 and "show interfaces status" still showed
+Fa0/1 as "connected" with PC0's original MAC — meaning PC0 was
+actually never removed, or PC6 never really landed on Fa0/1 in
+the first place. Spent a while cross-checking this with
+"show port-security address" and "show mac address-table",
+which confirmed Fa0/1 was still locked to PC0's MAC.
+
+Checked PC6 itself with "ipconfig /all" — it had no IP address
+at all (0.0.0.0), meaning it was never actually set to DHCP
+either, so even if it had been on the right port, there may
+not have been real traffic to trigger anything yet.
+
+Fixed it properly by:
+ 1. Deleting the cable between PC0 and Fa0/1 entirely.
+ 2. Running a brand new cable from PC6 directly to SW1
+    Fa0/1, so there was no ambiguity about which port it was on.
+ 3. Setting PC6 to DHCP.
+ 4. Running "ping 192.168.10.1" from PC6 to force it to send
+    traffic out that port.
+
+Result: the very first frame PC6 sent (its DHCP discover
+broadcast) was enough to trigger the violation instantly —
+that's actually why PC6 could never get an IP no matter how
+many times DHCP was retried: port security was shutting the
+port down before DHCP could ever finish.
+
+Confirmed with:
+  show port-security interface fastEthernet0/1
+    Port Status                : Secure-shutdown
+    Last Source Address:Vlan   : 0002.4A86.D860:10  (PC6's MAC)
+    Security Violation Count   : 1
+
+RECOVERY (and a second small mistake worth noting):
+First recovery attempt ran "shutdown" / "no shutdown" on Fa0/1
+while PC6's cable was STILL physically plugged into that port.
+The port came back up, instantly saw PC6's MAC again, and shut
+itself straight back down a second time (same violation,
+logged again). Lesson: you have to physically remove the
+offending device's cable BEFORE cycling the port, not after —
+otherwise it just re-triggers immediately.
+
+Second recovery attempt, done correctly:
+ 1. Deleted PC6's cable from Fa0/1 completely (PC6 left
+    unplugged).
+ 2. Reconnected PC0 back onto Fa0/1 with a fresh cable.
+ 3. THEN ran:
+      configure terminal
+      interface fastEthernet0/1
+      shutdown
+      no shutdown
+      end
+      write memory
+
+Confirmed clean recovery:
+  show port-security interface fastEthernet0/1
+    Port Status                : Secure-up
+    Last Source Address:Vlan   : 00E0.F7CC.193D:10  (PC0's MAC, correct)
+    Security Violation Count   : 0
+
+Port security test fully proven and the network restored to
+its normal working state afterward.
+
+------------------------------------------------------------
+8. FINAL PROJECT STATUS
+------------------------------------------------------------
+All planned security controls are built AND proven with real
+evidence, not just configured:
+
+  - VLAN segmentation + router-on-a-stick inter-VLAN routing
+  - DHCP per VLAN, server on static IP
+  - SSH-only management access (no Telnet), encrypted secrets,
+    login banners
+  - ACL blocking Sales -> Management (proven)
+  - ACL + access-class restricting SSH to Management only
+    (proven both ways: blocked from Sales, worked from
+    Management)
+  - Port security, sticky MAC, shutdown-on-violation (proven,
+    including a real troubleshooting + recovery cycle)
+
+Project 1 is functionally complete. Remaining work is just
+documentation: README + screenshots packaged for GitHub /
+portfolio.
+
+============================================================
+END OF NOTES — project build complete, writing up
+documentation next.
+============================================================
